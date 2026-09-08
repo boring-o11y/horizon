@@ -4,6 +4,8 @@ namespace Laravel\Horizon\Repositories;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Redis\Factory as RedisFactory;
+use Illuminate\Redis\Connections\PhpRedisClusterConnection;
+use Illuminate\Redis\Connections\PredisClusterConnection;
 use Illuminate\Support\Str;
 use Laravel\Horizon\Contracts\MetricsRepository;
 use Laravel\Horizon\Lock;
@@ -392,10 +394,26 @@ class RedisMetricsRepository implements MetricsRepository
      */
     public function clear()
     {
+        // SCAN has no key to route on, so a cluster cannot answer it. There the
+        // registries of measured jobs and queues stand in for the scan: every
+        // metric key adds its slug to one of them as it is written, so between
+        // them they name everything this repository has stored. They have to be
+        // read before the deletions below remove them.
+        $measured = $this->connectionSupportsScanning() ? [] : $this->measuredKeys();
+
         $this->forget('last_snapshot_at');
         $this->forget('measured_jobs');
         $this->forget('measured_queues');
         $this->forget('metrics:snapshot');
+
+        if (! $this->connectionSupportsScanning()) {
+            foreach ($measured as $key) {
+                $this->forget($key);
+                $this->forget('snapshot:'.$key);
+            }
+
+            return;
+        }
 
         foreach (['queue:*', 'job:*', 'snapshot:*'] as $pattern) {
             $cursor = null;
@@ -416,6 +434,32 @@ class RedisMetricsRepository implements MetricsRepository
                 }
             } while ($cursor > 0);
         }
+    }
+
+    /**
+     * Get the metric keys named by the measured job and queue registries.
+     *
+     * @return array
+     */
+    protected function measuredKeys()
+    {
+        return collect($this->measuredJobs())
+            ->map(fn ($job) => 'job:'.$job)
+            ->merge(collect($this->measuredQueues())->map(fn ($queue) => 'queue:'.$queue))
+            ->all();
+    }
+
+    /**
+     * Determine if the connection can be scanned for metric keys.
+     *
+     * @return bool
+     */
+    protected function connectionSupportsScanning()
+    {
+        $connection = $this->connection();
+
+        return ! $connection instanceof PhpRedisClusterConnection
+            && ! $connection instanceof PredisClusterConnection;
     }
 
     /**
